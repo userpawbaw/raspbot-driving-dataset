@@ -23,7 +23,7 @@ python raspbot_receiver.py --record "$RUN/npz" --drive-video "$RUN/pi" --minutes
 python raspbot_keyboard.py 192.168.1.11 --record --arcs --capture-controls
 ```
 
-Pi에 화면이 있다면 수신기 명령에 `--preview`를 붙여 전방 영상과 실제 32×32 입력을 비교할 수 있다. `--speed`는 최초 모터 명령값, `--max-speed`는 노트북에서 올릴 수 있는 상한이다.
+화면 없는 Pi에서는 수신기 명령 끝에 `--preview-port 8765`를 붙이고, 같은 로컬 네트워크의 노트북 브라우저에서 `http://<Pi IP>:8765/`를 연다. 왼쪽에 전방 영상, 오른쪽에 실제 32×32 입력이 표시된다. 영상은 수신기가 카메라에서 받아 공유하므로 주행·녹화와 동시에 볼 수 있다. Jupyter에서 실행할 때는 명령 전체를 `%%bash` 셀에 넣고 `--preview-port`를 사용한다. 주행할 때 키보드 프로그램 창에 포커스를 둔다. Pi에 모니터를 연결한 경우에는 `--preview`로 Pi에 창을 띄울 수 있다. `--speed`는 최초 모터 명령값, `--max-speed`는 노트북에서 올릴 수 있는 상한이다.
 
 ## 3. 연속 천장 영상에서 주행을 여러 번 찍기
 

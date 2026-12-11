@@ -171,7 +171,7 @@ class CameraStream:
             self.thread.join(timeout=1)
 
 
-def show_preview(cv2, native, model_frame):
+def compose_preview(cv2, native, model_frame):
     height, width = native.shape[:2]
     height = min(height, 480)
     camera = cv2.resize(native, (round(width * height / native.shape[0]), height),
@@ -183,7 +183,11 @@ def show_preview(cv2, native, model_frame):
                     0.6, (0, 0, 0), 3, cv2.LINE_AA)
         cv2.putText(panel, label, (8, 24), cv2.FONT_HERSHEY_SIMPLEX,
                     0.6, (255, 255, 255), 1, cv2.LINE_AA)
-    cv2.imshow(PREVIEW_TITLE, cv2.hconcat([camera, model]))
+    return cv2.hconcat([camera, model])
+
+
+def show_preview(cv2, native, model_frame):
+    cv2.imshow(PREVIEW_TITLE, compose_preview(cv2, native, model_frame))
     cv2.waitKey(1)
 
 
@@ -348,6 +352,8 @@ def main():
                         help='Save camera-resolution video, sample timestamps and motor commands alongside --record')
     parser.add_argument('--preview', action='store_true',
                         help='Show the camera and 32x32 input on the receiver computer')
+    parser.add_argument('--preview-port', type=int, metavar='PORT',
+                        help='Serve a read-only camera preview to a browser on the local network')
     parser.add_argument('--finish-on-interrupt', action='store_true',
                         help='Mark the finish point when the operator interrupts the receiver')
     parser.add_argument('--inner-ratio', type=float, default=DEFAULT_INNER_RATIO)
@@ -369,8 +375,10 @@ def main():
         parser.error('--drive-video requires --record')
     if args.drive_video is not None and args.drive_video.exists():
         parser.error('--drive-video requires a new output directory')
-    if args.preview and not (args.record or args.model):
-        parser.error('--preview requires --record or --model')
+    if (args.preview or args.preview_port is not None) and not (args.record or args.model):
+        parser.error('Preview requires --record or --model')
+    if args.preview_port is not None and not 1 <= args.preview_port <= 65535:
+        parser.error('--preview-port must be between 1 and 65535')
     has_display = os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')
     if args.preview and sys.platform.startswith('linux') and not has_display:
         parser.error('--preview requires a graphical session on the receiver computer')
@@ -416,13 +424,15 @@ def main():
                                 motor_ids=args.motor_ids, dry_run=args.dry_run, pan_commanded=False)
     stream = None
     if dataset is not None or policy is not None:
-        stream = CameraStream(args.camera, keep_native=args.preview or args.drive_video is not None)
+        stream = CameraStream(args.camera, keep_native=(args.preview or args.preview_port is not None
+                                                       or args.drive_video is not None))
     video = (DrivingVideo(stream.cv2, args.drive_video, 1 / SAMPLE_PERIOD)
              if args.drive_video is not None else None)
     command_log = None
     event_file = None
     event_rows = None
     preview_open = False
+    network_preview = None
     speed = args.speed
     take_id = 0
     segment_id = 0
@@ -487,6 +497,10 @@ def main():
                     raise RuntimeError('Camera did not return five frames within five seconds')
                 if stream.error is not None:
                     raise RuntimeError('Camera initialization failed') from stream.error
+                if args.preview_port is not None:
+                    from raspbot_preview import NetworkPreview
+                    network_preview = NetworkPreview(args.preview_port, stream.observation, compose_preview, stream.cv2)
+                    print(f'Browser preview: http://<Pi IP>:{args.preview_port}/', flush=True)
                 if video is not None:
                     _, native = stream.observation()
                     camera_resolution = [native.shape[1], native.shape[0]]
@@ -815,8 +829,12 @@ def main():
                             stream.cv2.destroyWindow(PREVIEW_TITLE)
                     finally:
                         try:
-                            if video is not None and video.thread.ident is not None:
-                                video.close()
+                            try:
+                                if network_preview is not None:
+                                    network_preview.close()
+                            finally:
+                                if video is not None and video.thread.ident is not None:
+                                    video.close()
                         finally:
                             if dataset is not None:
                                 try:
