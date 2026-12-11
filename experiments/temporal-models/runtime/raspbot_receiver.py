@@ -385,8 +385,8 @@ def main():
             server.bind(('0.0.0.0', PORT))
             server.settimeout(0.05)
             if bot is not None:
-                bot.Ctrl_Servo(2, args.tilt)
-                print(f'Camera tilt={args.tilt}. Pan servo untouched.', flush=True)
+                bot.Ctrl_Servo(1, args.tilt)  # Vertical servo on the project vehicle.
+                print(f'Camera tilt (S1)={args.tilt}', flush=True)
             if stream is not None:
                 stream.thread.start()
                 if not stream.ready.wait(timeout=5):

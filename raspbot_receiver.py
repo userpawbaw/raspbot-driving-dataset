@@ -110,6 +110,7 @@ def drive_arc(controller, command, speed, motor_ids,
 
 SAMPLE_PERIOD = 0.1
 CAMERA_REQUESTED_FPS = 30
+TILT_SERVO_ID = 1  # Vertical servo on the vehicle used for this project.
 PREVIEW_TITLE = 'Raspbot - camera and model input'
 
 
@@ -421,7 +422,8 @@ def main():
     dataset = Dataset(args.record, args.samples, args.speed, -1, args.tilt, paired=paired) if args.record else None
     if dataset is not None:
         dataset.metadata.update(start_condition=args.start_condition, inner_ratio=args.inner_ratio,
-                                motor_ids=args.motor_ids, dry_run=args.dry_run, pan_commanded=False)
+                                motor_ids=args.motor_ids, dry_run=args.dry_run,
+                                tilt_servo_id=TILT_SERVO_ID, pan_commanded=False)
     stream = None
     if dataset is not None or policy is not None:
         stream = CameraStream(args.camera, keep_native=(args.preview or args.preview_port is not None
@@ -472,7 +474,7 @@ def main():
 
     def move_tilt(angle):
         if bot is not None:
-            bot.Ctrl_Servo(2, angle)
+            bot.Ctrl_Servo(TILT_SERVO_ID, angle)
         log_event('tilt', angle)
 
     try:
@@ -489,8 +491,8 @@ def main():
             server.bind(('0.0.0.0', PORT))
             server.settimeout(0.05)
             if bot is not None:
-                bot.Ctrl_Servo(2, args.tilt)
-                print(f'Camera tilt={args.tilt}. Pan servo untouched.', flush=True)
+                bot.Ctrl_Servo(TILT_SERVO_ID, args.tilt)
+                print(f'Camera tilt (S{TILT_SERVO_ID})={args.tilt}', flush=True)
             if stream is not None:
                 stream.thread.start()
                 if not stream.ready.wait(timeout=5):
