@@ -115,12 +115,13 @@ PREVIEW_TITLE = 'Raspbot - camera and model input'
 
 
 class CameraStream:
-    def __init__(self, index, keep_native=False):
+    def __init__(self, index, keep_native=False, on_capture=None):
         import cv2
         self.cv2 = cv2
         self.index = index
         self.frames = deque(maxlen=10)
         self.keep_native = keep_native
+        self.on_capture = on_capture
         self.native = None
         self.lock = Lock()
         self.closing = Event()
@@ -148,6 +149,8 @@ class CameraStream:
                         self.native = frame
                     if len(self.frames) == 5:
                         self.ready.set()
+                if self.on_capture is not None:
+                    self.on_capture(timestamp, frame)
         except Exception as error:
             self.error = error
             self.ready.set()
@@ -351,6 +354,8 @@ def main():
                         help='Save paired datasets under a directory, or use .npz for legacy recording')
     parser.add_argument('--drive-video', type=Path, metavar='NEW_DIR',
                         help='Save camera-resolution video, sample timestamps and motor commands alongside --record')
+    parser.add_argument('--video-hz', type=int, choices=(10, 20), default=20,
+                        help='Save an additional camera-timed 20 Hz stream by default; use 10 to save only the sample video')
     parser.add_argument('--preview', action='store_true',
                         help='Show the camera and 32x32 input on the receiver computer')
     parser.add_argument('--preview-port', type=int, metavar='PORT',
@@ -430,6 +435,26 @@ def main():
                                                        or args.drive_video is not None))
     video = (DrivingVideo(stream.cv2, args.drive_video, 1 / SAMPLE_PERIOD)
              if args.drive_video is not None else None)
+    video20 = None
+    video_context = None
+    last_video_slot = None
+
+    def capture_video20(timestamp, frame):
+        nonlocal last_video_slot
+        context = video_context
+        if context is None:
+            return
+        elapsed = timestamp - command_log.origin
+        slot = int(elapsed * 20)
+        if slot != last_video_slot:
+            last_video_slot = slot
+            video20.submit(frame, (elapsed, command_log.utc(timestamp), slot, *context))
+
+    if video is not None and args.video_hz == 20:
+        video20 = DrivingVideo(stream.cv2, args.drive_video, 20, stem='front_20hz', log_name='front_20hz',
+                               columns=('command_clock_s', 'capture_utc', 'slot', 'take_id', 'segment_id',
+                                        'mode', 'record_type'))
+        stream.on_capture = capture_video20
     command_log = None
     event_file = None
     event_rows = None
@@ -507,6 +532,8 @@ def main():
                     _, native = stream.observation()
                     camera_resolution = [native.shape[1], native.shape[0]]
                     video.thread.start()
+                    if video20 is not None:
+                        video20.thread.start()
                 if args.preview:
                     stream.cv2.namedWindow(PREVIEW_TITLE, stream.cv2.WINDOW_NORMAL)
                     preview_open = True
@@ -676,12 +703,21 @@ def main():
                         segment_started = cue.settled_after
                         log_event('take_ready')
 
+                if video20 is not None:
+                    if recording_mode is not None or (not controlled_recording and dataset.started is not None):
+                        video_context = (take_id, segment_id, recording_label(),
+                                         'sync' if cue is not None and cue.running else 'drive')
+                    else:
+                        video_context = None
+
                 if stream is None:
                     continue
                 if stream.error is not None:
                     raise RuntimeError('Camera capture failed') from stream.error
                 if video is not None and video.error is not None:
                     raise RuntimeError('Driving video recording failed') from video.error
+                if video20 is not None and video20.error is not None:
+                    raise RuntimeError('20 Hz video recording failed') from video20.error
                 if dataset is not None and dataset.started is not None and now - dataset.started >= args.minutes * 60:
                     break
                 if now < next_tick:
@@ -818,6 +854,7 @@ def main():
                         else:
                             print('Finish not marked: controlled recording was off or switching modes.', flush=True)
                 finally:
+                    video_context = None
                     stream.close()
                     try:
                         if event_file is not None:
@@ -835,8 +872,12 @@ def main():
                                 if network_preview is not None:
                                     network_preview.close()
                             finally:
-                                if video is not None and video.thread.ident is not None:
-                                    video.close()
+                                try:
+                                    if video20 is not None and video20.thread.ident is not None:
+                                        video20.close()
+                                finally:
+                                    if video is not None and video.thread.ident is not None:
+                                        video.close()
                         finally:
                             if dataset is not None:
                                 try:
@@ -854,6 +895,10 @@ def main():
                                             'session_end_utc': command_log.utc(time.monotonic()),
                                             'take_count': take_id,
                                             'sync_tilt': args.sync_tilt,
+                                            'video_20hz': ({'video': 'front_20hz.avi', 'log': 'front_20hz.csv',
+                                                           'frames': video20.frames_written,
+                                                           'dropped_frames': video20.dropped}
+                                                          if video20 is not None else None),
                                             'recording': dataset.metadata,
                                             'capture_settings': {
                                                 'max_speed': args.max_speed,

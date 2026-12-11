@@ -8,6 +8,8 @@ from threading import Event, Thread
 
 MODE_NAMES = ('NORMAL', 'RECOVERY')
 MOTOR_POWER_COLUMNS = ('left1', 'left2', 'right1', 'right2')
+DRIVE_VIDEO_COLUMNS = ('sample_index', 'capture_s', 'sample_s', 'command', 'mode', 'segment_id',
+                       *MOTOR_POWER_COLUMNS, 'capture_utc', 'take_id', 'speed', 'record_type')
 
 
 def recording_packet(command, revision, enabled, mode):
@@ -112,10 +114,14 @@ class MotorCommandLog:
 class DrivingVideo:
     """Write camera frames and the matching dataset sample log off the control loop."""
 
-    def __init__(self, cv2, directory, fps):
+    def __init__(self, cv2, directory, fps, *, stem='front', log_name='drive', columns=DRIVE_VIDEO_COLUMNS):
         self.cv2 = cv2
         self.directory = directory
         self.fps = fps
+        self.stem = stem
+        self.log_name = log_name
+        self.columns = columns
+        self.frames_written = 0
         self.pending = Queue(maxsize=8)
         self.closing = Event()
         self.error = None
@@ -128,17 +134,14 @@ class DrivingVideo:
         except Full:
             self.dropped += 1
             if self.dropped == 1:
-                print('Video writer is falling behind. Missing video frames will have gaps in sample_index.',
-                      flush=True)
+                print(f'{self.stem}.avi writer is falling behind. Some frames may be missing.', flush=True)
 
     def write(self):
         video = None
         try:
-            with (self.directory / 'drive.csv').open('w', newline='', encoding='utf-8') as file:
+            with (self.directory / f'{self.log_name}.csv').open('w', newline='', encoding='utf-8') as file:
                 log = csv.writer(file)
-                log.writerow(('video_frame', 'sample_index', 'capture_s', 'sample_s', 'command',
-                              'mode', 'segment_id', *MOTOR_POWER_COLUMNS,
-                              'capture_utc', 'take_id', 'speed', 'record_type'))
+                log.writerow(('video_frame', *self.columns))
                 frame_index = 0
                 while not self.closing.is_set() or not self.pending.empty():
                     try:
@@ -148,7 +151,7 @@ class DrivingVideo:
                     height, width = frame.shape[:2]
                     if video is None:
                         size = (width, height)
-                        video = self.cv2.VideoWriter(str(self.directory / 'front.avi'),
+                        video = self.cv2.VideoWriter(str(self.directory / f'{self.stem}.avi'),
                                                      self.cv2.VideoWriter_fourcc(*'MJPG'),
                                                      self.fps, size)
                         if not video.isOpened():
@@ -158,6 +161,7 @@ class DrivingVideo:
                     video.write(frame)
                     log.writerow((frame_index, *row))
                     frame_index += 1
+                    self.frames_written = frame_index
         except Exception as error:
             self.error = error
         finally:

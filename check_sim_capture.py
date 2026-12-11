@@ -114,6 +114,20 @@ def check(directory):
             'Motor log does not cover the sample interval')
     if log_version >= 2:
         check_motor_settings(commands, events, session)
+    extra_video = session.get('video_20hz')
+    if extra_video:
+        require(extra_video['dropped_frames'] == 0, '20 Hz video writer dropped frames')
+        extra_rows = csv_rows(directory / extra_video['log'])
+        extra_count = decoded_frames(directory / extra_video['video'])
+        require(extra_count == len(extra_rows) == extra_video['frames'], '20 Hz video/log frame count mismatch')
+        slots = [int(row['slot']) for row in extra_rows]
+        times = [float(row['command_clock_s']) for row in extra_rows]
+        require(np.isfinite(times).all() and all(first < second for first, second in zip(times, times[1:])),
+                'Invalid 20 Hz video timestamps')
+        require([int(row['video_frame']) for row in extra_rows] == list(range(extra_count))
+                and slots == [int(stamp * 20) for stamp in times] and len(set(slots)) == extra_count,
+                'Invalid 20 Hz frame indices')
+        print(f'OK: {extra_count} frames in the separate 20 Hz video')
     print(f'OK: {frames} front frames ({len(cues)} tilt), {len(commands)} motor commands, '
           f'{len(session["datasets"])} NPZ files')
     print(f'Tilt home={recording["tilt"]}, initial motor speed={recording["speed"]}')
