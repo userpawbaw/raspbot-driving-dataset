@@ -3,12 +3,14 @@
 import argparse
 import csv
 import json
+from bisect import bisect_right
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-from raspbot_receiver import ACTION_NAMES
+from raspbot_receiver import ACTION_NAMES, wheel_powers
+from raspbot_recording import MOTOR_POWER_COLUMNS
 
 
 def require(condition, message):
@@ -34,8 +36,29 @@ def decoded_frames(path):
         video.release()
 
 
+def check_motor_settings(commands, events, session):
+    recording = session['recording']
+    speed_limit = session['capture_settings']['max_speed']
+    changes = [row for row in events if row['event'] == 'speed_set']
+    change_times = [float(row['command_clock_s']) for row in changes]
+    require(np.isfinite(change_times).all() and change_times == sorted(change_times),
+            'Invalid speed change timestamps')
+    speeds = [int(recording['speed'])] + [int(row['speed']) for row in changes]
+    require(all(1 <= speed <= speed_limit <= 255 for speed in speeds), 'Speed outside configured limits')
+    for row, speed in zip(changes, speeds[1:]):
+        require(min(int(row['requested_speed']), speed_limit) == speed, 'Requested speed does not match settings')
+    for row in commands:
+        index = bisect_right(change_times, float(row['issued_s']))
+        speed = int(row['speed'])
+        expected = wheel_powers(row['command'].encode('ascii'), speed, float(recording['inner_ratio']))
+        require(speed == speeds[index] and expected == tuple(int(row[key]) for key in MOTOR_POWER_COLUMNS),
+                f'Motor command or speed mismatch at {row["issued_s"]} s')
+    print(f'OK: {len(changes)} speed changes and four motor commands checked against session settings')
+
+
 def check(directory):
     session = json.loads((directory / 'session.json').read_text(encoding='utf-8'))
+    log_version = session.get('log_schema_version', 1)
     require(session['video_complete'] and session['dropped_video_samples'] == 0,
             'Receiver reported missing video frames')
     recording = session['recording']
@@ -52,7 +75,7 @@ def check(directory):
     require([int(row['sample_index']) for row in samples] == list(range(len(samples))),
             'Unexpected gaps in sample_index')
     require(all(not row['sample_index'] for row in cues), 'Tilt frames cannot be labeled as training samples')
-    if 'session_start_utc' in session:
+    if log_version >= 2 or 'session_start_utc' in session:
         utc = [row['capture_utc'] for row in rows]
         require(all(first <= second for first, second in zip(utc, utc[1:])) and all(utc),
                 'Missing or out-of-order frame UTC timestamps')
@@ -89,6 +112,8 @@ def check(directory):
     last_sample = sample_times[-1] + session['sample_zero_in_commands_s']
     require(issued[0] <= first_sample <= last_sample <= returned[-1],
             'Motor log does not cover the sample interval')
+    if log_version >= 2:
+        check_motor_settings(commands, events, session)
     print(f'OK: {frames} front frames ({len(cues)} tilt), {len(commands)} motor commands, '
           f'{len(session["datasets"])} NPZ files')
     print(f'Tilt home={recording["tilt"]}, initial motor speed={recording["speed"]}')

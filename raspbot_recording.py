@@ -7,6 +7,7 @@ from queue import Empty, Full, Queue
 from threading import Event, Thread
 
 MODE_NAMES = ('NORMAL', 'RECOVERY')
+MOTOR_POWER_COLUMNS = ('left1', 'left2', 'right1', 'right2')
 
 
 def recording_packet(command, revision, enabled, mode):
@@ -93,15 +94,16 @@ class MotorCommandLog:
         self.unix_origin = time.time()
         self.file = path.open('x', newline='', encoding='utf-8')
         self.rows = csv.writer(self.file)
-        self.rows.writerow(('issued_s', 'returned_s', 'command', 'left1', 'left2', 'right1', 'right2'))
+        self.rows.writerow(('issued_s', 'returned_s', 'command', *MOTOR_POWER_COLUMNS,
+                            'speed', 'take_id', 'mode'))
 
     def utc(self, monotonic_time):
         unix_time = self.unix_origin + (monotonic_time - self.origin)
         return datetime.fromtimestamp(unix_time, tz=timezone.utc).isoformat(timespec='milliseconds')
 
-    def append(self, issued, returned, command, powers):
+    def append(self, issued, returned, command, powers, *, speed, take_id, mode):
         self.rows.writerow((issued - self.origin, returned - self.origin,
-                            command.decode('ascii'), *powers))
+                            command.decode('ascii'), *powers, speed, take_id, mode))
 
     def close(self):
         self.file.close()
@@ -135,7 +137,7 @@ class DrivingVideo:
             with (self.directory / 'drive.csv').open('w', newline='', encoding='utf-8') as file:
                 log = csv.writer(file)
                 log.writerow(('video_frame', 'sample_index', 'capture_s', 'sample_s', 'command',
-                              'mode', 'segment_id', 'left1', 'left2', 'right1', 'right2',
+                              'mode', 'segment_id', *MOTOR_POWER_COLUMNS,
                               'capture_utc', 'take_id', 'speed', 'record_type'))
                 frame_index = 0
                 while not self.closing.is_set() or not self.pending.empty():

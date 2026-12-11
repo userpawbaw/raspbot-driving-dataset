@@ -109,6 +109,7 @@ def drive_arc(controller, command, speed, motor_ids,
 
 
 SAMPLE_PERIOD = 0.1
+CAMERA_REQUESTED_FPS = 30
 PREVIEW_TITLE = 'Raspbot - camera and model input'
 
 
@@ -132,7 +133,7 @@ class CameraStream:
             cap = self.cv2.VideoCapture(self.index)
             if not cap.isOpened():
                 raise RuntimeError(f'Cannot open camera {self.index}')
-            cap.set(self.cv2.CAP_PROP_FPS, 30)
+            cap.set(self.cv2.CAP_PROP_FPS, CAMERA_REQUESTED_FPS)
             while not self.closing.is_set():
                 ok, frame = cap.read()
                 timestamp = time.monotonic()
@@ -424,6 +425,7 @@ def main():
     preview_open = False
     speed = args.speed
     take_id = 0
+    segment_id = 0
     marker_state = 'idle'
     cue = TiltCue(args.tilt, args.sync_tilt) if args.sync_tilt is not None else None
     last_sync_frame = None
@@ -433,6 +435,12 @@ def main():
     recording_mode = None
     controlled_recording = paired
     segment_started = float('inf')
+    camera_resolution = None
+
+    def recording_label():
+        if recording_mode is not None:
+            return MODE_NAMES[recording_mode]
+        return 'OFF' if controlled_recording else 'CONTINUOUS'
 
     def drive(command):
         powers = wheel_powers(command, speed, args.inner_ratio)
@@ -441,13 +449,15 @@ def main():
             set_wheel_powers(bot, args.motor_ids, powers)
         returned = time.monotonic()
         if command_log is not None:
-            command_log.append(issued, returned, command, powers)
+            command_log.append(issued, returned, command, powers, speed=speed,
+                               take_id=take_id, mode=recording_label())
         print(command.decode(), flush=True)
 
-    def log_event(event, tilt=''):
+    def log_event(event, tilt='', *, requested_speed=''):
         if event_rows is not None:
             stamp = time.monotonic()
-            event_rows.writerow((event, take_id, stamp - command_log.origin, command_log.utc(stamp), speed, tilt))
+            event_rows.writerow((event, take_id, stamp - command_log.origin, command_log.utc(stamp), speed, tilt,
+                                 recording_label(), segment_id, requested_speed))
             event_file.flush()
 
     def move_tilt(angle):
@@ -461,7 +471,8 @@ def main():
             command_log = MotorCommandLog(video.directory / 'commands.csv')
             event_file = (video.directory / 'events.csv').open('x', newline='', encoding='utf-8')
             event_rows = csv.writer(event_file)
-            event_rows.writerow(('event', 'take_id', 'command_clock_s', 'utc', 'speed', 'tilt'))
+            event_rows.writerow(('event', 'take_id', 'command_clock_s', 'utc', 'speed', 'tilt',
+                                 'mode', 'segment_id', 'requested_speed'))
             log_event('session_start')
         drive(b'STOP')
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
@@ -477,6 +488,8 @@ def main():
                 if stream.error is not None:
                     raise RuntimeError('Camera initialization failed') from stream.error
                 if video is not None:
+                    _, native = stream.observation()
+                    camera_resolution = [native.shape[1], native.shape[0]]
                     video.thread.start()
                 if args.preview:
                     stream.cv2.namedWindow(PREVIEW_TITLE, stream.cv2.WINDOW_NORMAL)
@@ -504,7 +517,6 @@ def main():
             recording_revision = -1
             capture_client = None
             last_marker = 0
-            segment_id = 0
             context_segment_id = 0
             if stream is not None:
                 server.settimeout(0.01)
@@ -524,6 +536,8 @@ def main():
                         autonomy.expire(now)
                     recording_source = None
                     recording_mode = None
+                    timed_out = last_command != float('-inf')
+                    last_command = float('-inf')
                     if cue is not None and cue.running:
                         marker_state = 'cancelled'
                         cue.cancel(move_tilt)
@@ -532,6 +546,8 @@ def main():
                         drive(b'STOP')
                         active = b'STOP'
                         print('Command timeout', flush=True)
+                    if timed_out:
+                        log_event('command_timeout')
 
                 capture = parse_capture_packet(packet) if video is not None else None
                 if capture is not None:
@@ -571,10 +587,12 @@ def main():
                         recording_revision = revision
                         recording_mode = mode
                         command = candidate
+                        if new_segment:
+                            log_event('recording_mode')
                         if capture is not None:
                             if requested_speed and speed != min(requested_speed, args.max_speed):
                                 speed = min(requested_speed, args.max_speed)
-                                log_event('speed_set')
+                                log_event('speed_set', requested_speed=requested_speed)
                             if cue is not None and cue.running and mode is None:
                                 marker_state = 'cancelled'
                                 cue.cancel(move_tilt)
@@ -593,7 +611,10 @@ def main():
                     # Plain packets may stop a controlled recording run but never arm recording.
                     if command == b'STOP':
                         recording_source = None
+                        was_recording = recording_mode is not None
                         recording_mode = None
+                        if was_recording:
+                            log_event('recording_mode')
                         if cue is not None and cue.running:
                             marker_state = 'cancelled'
                             cue.cancel(move_tilt)
@@ -803,6 +824,7 @@ def main():
                                     if video is not None and video.thread.ident is not None:
                                         datasets = [os.path.relpath(path, video.directory) for path in paths]
                                         manifest = {
+                                            'log_schema_version': 2,
                                             'datasets': datasets,
                                             'dropped_video_samples': video.dropped,
                                             'video_complete': video.error is None and video.dropped == 0,
@@ -813,6 +835,18 @@ def main():
                                             'take_count': take_id,
                                             'sync_tilt': args.sync_tilt,
                                             'recording': dataset.metadata,
+                                            'capture_settings': {
+                                                'max_speed': args.max_speed,
+                                                'control_period_s': SAMPLE_PERIOD,
+                                                'command_timeout_s': TIMEOUT,
+                                                'record_limit_minutes': args.minutes,
+                                                'record_limit_samples': args.samples,
+                                                'camera_index': args.camera,
+                                                'camera_requested_fps': CAMERA_REQUESTED_FPS,
+                                                'camera_resolution_px': camera_resolution,
+                                                'avi_playback_fps': video.fps,
+                                                'finish_on_interrupt': args.finish_on_interrupt,
+                                            },
                                         }
                                         (video.directory / 'session.json').write_text(
                                             json.dumps(manifest, indent=2) + '\n', encoding='utf-8')

@@ -51,9 +51,9 @@ Pi에 화면이 있다면 수신기 명령에 `--preview`를 붙여 전방 영�
   <UTC 세션 폴더>/
     pi/front.avi                # 틸트 표식과 주행 장면
     pi/drive.csv                # 프레임별 UTC, 테이크, 속도, NPZ 대응
-    pi/events.csv               # 테이크 시작·준비, 틸트 동작, 속도 변경
-    pi/commands.csv             # 모터 명령 호출 시각과 네 바퀴 명령값
-    pi/session.json             # 세션 UTC, 시간축 변환값, 짝이 되는 NPZ
+    pi/events.csv               # 테이크, 틸트, 녹화 모드, 속도 요청·적용값
+    pi/commands.csv             # 모터 명령 호출 시각, 설정 속도, 테이크, 네 바퀴 명령값
+    pi/session.json             # 세션 UTC, 시간축 변환값, 수집 설정, 짝이 되는 NPZ
     npz/legacy/run_000001.npz
     npz/mode/run_000001.npz
 ```
@@ -65,4 +65,6 @@ python check_sim_capture.py <UTC-세션-폴더>/pi --overhead overhead.mp4
 ```
 
 - [ ] 검사는 전방 AVI, CSV, NPZ의 대응과 완료된 테이크의 두 번 틸트 기록을 확인한다. 천장 영상에서 두 번 움직임이 실제로 보이는지는 영상으로 확인한다. 일부 테이크가 실패해도 시간과 번호를 메모해 순서가 밀리지 않게 한다.
+- [ ] 주행 명령 재생에는 `commands.csv`의 시각과 네 바퀴 명령값을 사용한다. `events.csv`는 Pi가 속도 변경을 받은 시점을, `commands.csv`는 새 값으로 모터를 구동한 시점을 보여 준다. 검사기는 두 기록의 속도와 모터 명령값을 대조한다.
+- [ ] 초기·최대 속도, 안쪽 바퀴 비율, 모터 채널 순서, 틸트, 제어 주기, 카메라 번호·해상도·요청 FPS는 Pi 세션에 저장된다. `notes.md`에는 장애물 실측 좌표, 노면이 바뀐 경우의 상태, 확인 가능한 시작·종료 배터리 상태를 우선 남긴다. 카메라 장착이 바뀌면 방향이나 장착 사진도 새로 남긴다. 실제 바퀴 회전수는 계측할 수 있을 때 센서 자료로 별도 저장한다.
 - [ ] 틸트 동작은 `front.avi`에는 저장되고 학습 NPZ에서는 빠진다. AVI 재생 시간 대신 `drive.csv` 촬영 시각을 사용한다. 센서 자료 분석은 [시뮬레이터 제작·보정 설계](SIMULATION_DESIGN.md)에 정리했다.
