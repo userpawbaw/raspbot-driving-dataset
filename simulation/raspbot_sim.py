@@ -9,15 +9,11 @@ from pathlib import Path
 
 from raspbot_receiver import DEFAULT_INNER_RATIO, SAMPLE_PERIOD, wheel_powers
 
-PHYSICS_STEPS = 10
+from .vehicle import Pose, Vehicle
+
+MIN_PHYSICS_STEPS = 10
+MAX_CORNER_TRAVEL_M = 0.003
 TARGET_LAPS = 3
-
-
-@dataclass(frozen=True)
-class Pose:
-    x: float
-    y: float
-    yaw: float
 
 
 @dataclass(frozen=True)
@@ -41,21 +37,13 @@ class Gate:
 
 
 @dataclass(frozen=True)
-class Vehicle:
-    length_m: float
-    width_m: float
-    effective_track_m: float
-    full_command_speed_m_s: float
-    response_time_s: float
-
-
-@dataclass(frozen=True)
 class Status:
     pose: Pose
     elapsed_s: float
     laps: int
     next_gate: int
     result: str
+    contact_part: str | None = None
 
 
 class TrackSimulator:
@@ -67,6 +55,8 @@ class TrackSimulator:
         self.start = Pose(*config['start_pose'])
         self.gates = tuple(Gate(**item) for item in config['gates'])
         self.vehicle = Vehicle(**config['vehicle'])
+        self.footprints = self.vehicle.footprints()
+        self.footprint_radius = max(part.radius for part in self.footprints)
         self.timeout_s = config['timeout_s']
 
         if any(len(pair) != 2 for pair in (
@@ -74,7 +64,7 @@ class TrackSimulator:
         )):
             raise ValueError('Track and obstacle coordinates must be x/y pairs')
         if any(not math.isfinite(value) or value <= 0 for value in (
-            *self.track_size, *self.obstacle_size, *vars(self.vehicle).values(), self.timeout_s
+            *self.track_size, *self.obstacle_size, self.timeout_s
         )):
             raise ValueError('Dimensions and vehicle dynamics must be finite and positive')
         for extent, center, size, limit in zip(
@@ -111,57 +101,56 @@ class TrackSimulator:
         ):
             raise ValueError('Obstacle offset is outside the configured limits')
         self.obstacle = tuple(center + offset for center, offset in zip(self.center, offset_m))
-        self.wheel_speed = (0.0, 0.0)
+        self.wheel_speed = (0.0, 0.0, 0.0, 0.0)
         self.status = Status(self.start, 0.0, 0, 0, 'running')
         return self.status
+
+    @property
+    def motion(self):
+        return self.vehicle.motion(self.wheel_speed)
 
     def collides(self, pose, *, obstacle_center=None, obstacle_size=None):
         if obstacle_center is None:
             obstacle_center = self.obstacle
         if obstacle_size is None:
             obstacle_size = self.obstacle_size
-        c, s = math.cos(pose.yaw), math.sin(pose.yaw)
-        half_length, half_width = self.vehicle.length_m / 2, self.vehicle.width_m / 2
-        radius_x = abs(c) * half_length + abs(s) * half_width
-        radius_y = abs(s) * half_length + abs(c) * half_width
-        width, height = self.track_size
-        if not (radius_x < pose.x < width - radius_x and radius_y < pose.y < height - radius_y):
-            return True
-        dx, dy = pose.x - obstacle_center[0], pose.y - obstacle_center[1]
-        obstacle_x, obstacle_y = (size / 2 for size in obstacle_size)
-        # Separating axes of the rectangular vehicle and axis-aligned obstacle.
-        return (abs(dx) <= obstacle_x + radius_x and abs(dy) <= obstacle_y + radius_y
-                and abs(c * dx + s * dy) <= half_length + abs(c) * obstacle_x + abs(s) * obstacle_y
-                and abs(-s * dx + c * dy) <= half_width + abs(s) * obstacle_x + abs(c) * obstacle_y)
+        return self._contact(pose, obstacle_center, obstacle_size) is not None
+
+    def _contact(self, pose, center, size):
+        return next((part.name for part in self.footprints if part.hits(pose, self.track_size, center, size)), None)
 
     def step(self, command, *, speed=60, inner_ratio=DEFAULT_INNER_RATIO):
-        left1, left2, right1, right2 = wheel_powers(command, speed, inner_ratio)
-        return self.step_wheels((left1 + left2) / 2, (right1 + right2) / 2)
+        return self.step_motor_powers(*wheel_powers(command, speed, inner_ratio))
 
     def step_wheels(self, left, right):
-        if not (-255 <= left <= 255 and -255 <= right <= 255):
+        return self.step_motor_powers(left, left, right, right)
+
+    def step_motor_powers(self, left_front, left_rear, right_front, right_rear):
+        powers = (left_front, left_rear, right_front, right_rear)
+        if any(not -255 <= power <= 255 for power in powers):
             raise ValueError('Wheel commands must be in [-255, 255]')
         pose, elapsed = self.status.pose, self.status.elapsed_s
         laps, gate_index, result = self.status.laps, self.status.next_gate, self.status.result
         if result != 'running':
             raise RuntimeError('Reset the simulator before starting another episode')
         tick = min(SAMPLE_PERIOD, self.timeout_s - elapsed)
-        dt = tick / PHYSICS_STEPS
+        target = tuple(power / 255 * self.vehicle.full_command_speed_m_s for power in powers)
+        wheel_speed_bound = max(map(abs, (*self.wheel_speed, *target)))
+        corner_speed_bound = wheel_speed_bound * (math.sqrt(2) + self.footprint_radius / self.vehicle.yaw_lever_m)
+        steps = max(MIN_PHYSICS_STEPS, math.ceil(tick * corner_speed_bound / MAX_CORNER_TRAVEL_M))
+        dt = tick / steps
         alpha = -math.expm1(-dt / self.vehicle.response_time_s)
-        target = tuple(power / 255 * self.vehicle.full_command_speed_m_s for power in (left, right))
+        contact = None
 
-        for _ in range(PHYSICS_STEPS):
+        for _ in range(steps):
             self.wheel_speed = tuple(
                 initial + alpha * (requested - initial)
                 for initial, requested in zip(self.wheel_speed, target)
             )
-            v_left, v_right = self.wheel_speed
-            yaw_change = (v_right - v_left) / self.vehicle.effective_track_m * dt
-            heading = pose.yaw + yaw_change / 2
-            distance = (v_left + v_right) / 2 * dt
-            moved = Pose(pose.x + distance * math.cos(heading), pose.y + distance * math.sin(heading),
-                         pose.yaw + yaw_change)
-            if self.collides(moved):
+            motion = self.motion
+            moved = motion.advance(pose, dt)
+            contact = self._contact(moved, self.obstacle, self.obstacle_size)
+            if contact is not None:
                 elapsed += dt
                 result = 'collision'
                 break
@@ -171,9 +160,7 @@ class TrackSimulator:
                 if gate_index == 0:
                     laps += 1
                     if laps == TARGET_LAPS:
-                        pose = Pose(pose.x + (moved.x - pose.x) * crossing,
-                                    pose.y + (moved.y - pose.y) * crossing,
-                                    pose.yaw + yaw_change * crossing)
+                        pose = motion.advance(pose, dt * crossing)
                         elapsed += dt * crossing
                         result = 'finished'
                         break
@@ -183,7 +170,7 @@ class TrackSimulator:
         if result == 'running' and math.isclose(elapsed, self.timeout_s, rel_tol=0, abs_tol=1e-9):
             elapsed = self.timeout_s
             result = 'timeout'
-        self.status = Status(pose, elapsed, laps, gate_index, result)
+        self.status = Status(pose, elapsed, laps, gate_index, result, contact)
         return self.status
 
 
@@ -212,10 +199,10 @@ def save_plot(sim, path, output):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
-    from matplotlib.patches import Rectangle
+    from matplotlib.patches import Polygon, Rectangle
 
     width, height = sim.track_size
-    fig, ax = plt.subplots(figsize=(8, 6), layout='constrained')
+    fig, (ax, detail) = plt.subplots(1, 2, figsize=(10, 6), width_ratios=(3, 1), layout='constrained')
     ax.add_patch(Rectangle((0, 0), width, height, fill=False, edgecolor='#142439', linewidth=2))
     for center, size, color, alpha, label in (
         (sim.center, sim.envelope_size, '#6b8097', 0.20, 'Obstacle movement envelope'),
@@ -230,10 +217,27 @@ def save_plot(sim, path, output):
         ax.plot(x, y, linestyle='--', color='#87939f', lw=1)
         ax.text(sum(x) / 2 + 0.04, sum(y) / 2 + 0.04, name, fontsize=9)
     ax.plot([pose.x for pose in path], [pose.y for pose in path], color='#157451', label='Demo trajectory')
+    for pose in (path[0], path[len(path) // 2], path[-1]):
+        for part in sim.footprints:
+            color = '#27688f' if part.name == 'body' else '#142439'
+            ax.add_patch(Polygon(part.corners(pose), facecolor=color, alpha=0.75))
     ax.set(aspect='equal', xlabel='x (m)', ylabel='y (m)', xlim=(-0.15, width + 0.15), ylim=(-0.15, height + 0.15),
            title=f'Raspbot demo · {sim.status.laps} laps · {sim.status.elapsed_s:.2f} s')
     ax.legend(loc='upper center', bbox_to_anchor=(0.5, -0.1), ncols=2, frameon=False)
-    fig.savefig(output, dpi=160)
+    origin = Pose(0, 0, 0)
+    for part in sim.footprints:
+        color = '#27688f' if part.name == 'body' else '#142439'
+        detail.add_patch(Polygon(part.corners(origin), facecolor=color, alpha=0.85))
+        if part.name != 'body':
+            name = ''.join(word[0].upper() for word in part.name.split('_'))
+            detail.text(part.x, part.y, name, color='white', ha='center', va='center', fontsize=8)
+    camera = sim.vehicle.camera_pose(origin)
+    detail.plot(camera.x, camera.y, 'o', color='#e86b39')
+    detail.annotate('Camera', xy=(camera.x, camera.y), xytext=(8, 10), textcoords='offset points', fontsize=8)
+    radius = sim.footprint_radius
+    detail.set(aspect='equal', xlabel='Forward (m)', ylabel='Left (m)',
+               xlim=(-radius, radius + 0.04), ylim=(-radius, radius), title='Vehicle footprint')
+    fig.savefig(output, dpi=160, bbox_inches='tight', pad_inches=0.15)
     plt.close(fig)
 
 
@@ -248,8 +252,12 @@ def main():
     sim.reset(seed=args.seed)
     path = demo(sim)
     print(config.get('geometry_source', 'Geometry source not specified'))
+    if config.get('vehicle_source'):
+        print(config['vehicle_source'])
     print(f'Obstacle x={sim.obstacle[0]:.3f} m, y={sim.obstacle[1]:.3f} m')
     print(f'{sim.status.result}: {sim.status.laps}/{TARGET_LAPS} laps in {sim.status.elapsed_s:.3f} s')
+    if sim.status.contact_part:
+        print(f'First contact: {sim.status.contact_part}')
     if args.plot:
         save_plot(sim, path, args.plot)
     return 0 if sim.status.result == 'finished' else 1
