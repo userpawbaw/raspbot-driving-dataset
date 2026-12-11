@@ -1,0 +1,22 @@
+{
+  "geometry_source": "Example dimensions (m), pending the course PDF",
+  "track_size_m": [4.0, 3.0],
+  "obstacle_center_m": [2.0, 1.5],
+  "obstacle_size_m": [1.4, 0.9],
+  "obstacle_offset_limit_m": [0.30, 0.25],
+  "start_pose": [2.0, 0.5, 0.0],
+  "gates": [
+    {"axis": 1, "at": 1.5, "span": [2.0, 4.0], "direction": 1},
+    {"axis": 0, "at": 2.0, "span": [1.5, 3.0], "direction": -1},
+    {"axis": 1, "at": 1.5, "span": [0.0, 2.0], "direction": -1},
+    {"axis": 0, "at": 2.0, "span": [0.0, 1.5], "direction": 1}
+  ],
+  "vehicle": {
+    "length_m": 0.24,
+    "width_m": 0.17,
+    "effective_track_m": 0.16,
+    "full_command_speed_m_s": 2.0,
+    "response_time_s": 0.12
+  },
+  "timeout_s": 120.0
+}

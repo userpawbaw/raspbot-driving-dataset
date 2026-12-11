@@ -2,18 +2,24 @@ import argparse
 import socket
 import time
 import tkinter as tk
+from uuid import uuid4
 
 from raspbot_autonomy import KEEP, RUNNING, START, STOP, STOPPED, run_token
-from raspbot_recording import MODE_NAMES, recording_packet
+from raspbot_recording import MODE_NAMES, capture_packet, recording_packet
 
 PORT = 5005
 KEYS = {'w': 'w', 's': 's', 'a': 'a', 'd': 'd',
         'up': 'w', 'down': 's', 'left': 'a', 'right': 'd'}
 
 
-def command_for(pressed):
+def command_for(pressed, arcs=False):
     if not pressed:
         return b'STOP'
+    if arcs:
+        directions = [KEYS[key] for key in reversed(pressed)]
+        motion = next((key for key in directions if key in 'ws'), '')
+        turn = next((key for key in directions if key in 'ad'), '')
+        return (motion + turn).upper().encode('ascii')
     return KEYS[next(reversed(pressed))].upper().encode('ascii')
 
 
@@ -23,13 +29,23 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--record', action='store_true', help='Enable recording controls')
     modes.add_argument('--auto', action='store_true', help='Toggle ONNX driving with Space or the button')
+    parser.add_argument('--arcs', action='store_true',
+                        help='Combine forward/reverse and turn keys into arc commands')
+    parser.add_argument('--capture-controls', action='store_true',
+                        help='With --record, enable B for a new take and Q/E for speed')
     args = parser.parse_args()
+    if args.auto and args.arcs:
+        parser.error('--arcs is for manual driving')
+    if args.capture_controls and not args.record:
+        parser.error('--capture-controls requires --record')
 
     window = tk.Tk()
     window.title('Raspbot keyboard test')
     x11 = window.tk.call('tk', 'windowingsystem') == 'x11'
     instructions = ('Space starts or stops ONNX driving.' if args.auto else
                     'Use WASD or arrow keys. Last pressed direction wins. Space stops.')
+    if args.arcs:
+        instructions = 'Use WASD or arrow keys. W/S + A/D drives an arc. Space stops.'
     tk.Label(window, text=instructions, padx=20, pady=20).pack()
     intent = tk.StringVar(value='ONNX driving stopped' if args.auto else 'Sent: STOP')
     tk.Label(window, textvariable=intent).pack()
@@ -40,6 +56,10 @@ def main():
     if args.record:
         tk.Label(window, text='R: recording on/off    M: normal/recovery').pack()
         tk.Label(window, textvariable=recording_status, padx=20, pady=10).pack()
+    capture_status = tk.StringVar(value='Waiting for receiver speed')
+    if args.capture_controls:
+        tk.Label(window, text='B: mark new take while stopped    Q / E: speed -5 / +5').pack()
+        tk.Label(window, textvariable=capture_status, padx=20, pady=10).pack()
 
     enabled = False
     mode = 0
@@ -52,6 +72,22 @@ def main():
     latest_ack = b''
     last_reply = float('-inf')
     auto_token = None
+    capture_token = uuid4().hex[:16].encode('ascii')
+    speed = 0  # Ask the receiver for its starting setting.
+    marker = 0
+    marker_ack = (0, 'idle')
+    take_ack = 0
+    confirmed_revision = -1
+
+    def marker_busy():
+        return args.capture_controls and (marker > marker_ack[0] or marker_ack[1] == 'marking')
+
+    def manual_packet(command, packet_revision, packet_enabled):
+        if args.capture_controls:
+            return capture_packet(capture_token, packet_revision, packet_enabled, mode, speed, marker, command)
+        if args.record:
+            return recording_packet(command, packet_revision, packet_enabled, mode)
+        return command
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.connect((args.robot_ip, PORT))
@@ -66,8 +102,7 @@ def main():
         def send(command):
             intent.set('Sent: ' + command.decode())
             try:
-                packet = recording_packet(command, revision, enabled, mode) if args.record else command
-                client.send(packet)
+                client.send(manual_packet(command, revision, enabled))
             except OSError:
                 pass
 
@@ -78,7 +113,7 @@ def main():
                 pass
 
         def command():
-            return command_for(pressed)
+            return command_for(pressed, arcs=args.arcs)
 
         def stop(event=None):
             nonlocal auto_token
@@ -108,6 +143,7 @@ def main():
             auto_button.pack(pady=(0, 15))
 
         def on_press(event):
+            nonlocal marker, revision, speed
             key = event.keysym.lower()
             if args.auto and key == 'space':
                 if key in control_releases:
@@ -120,17 +156,25 @@ def main():
                 return
             if key == 'space':
                 stop()
-            elif args.record and key in ('r', 'm'):
+            elif (args.record and key in ('r', 'm')) or (args.capture_controls and key in ('b', 'q', 'e')):
                 if key in control_releases:
                     window.after_cancel(control_releases.pop(key))
                 if key not in controls_held:
                     controls_held.add(key)
-                    if key == 'r' and time.monotonic() - last_reply <= 0.5:
+                    connected = time.monotonic() - last_reply <= 0.5
+                    if key == 'r' and connected:
                         set_recording(not enabled, mode)
                     elif key == 'm':
                         set_recording(enabled, 1 - mode)
+                    elif key == 'b' and connected and not pressed and not marker_busy():
+                        set_recording(True, mode)
+                        marker += 1
+                        revision += 1
+                    elif key in ('q', 'e') and connected and speed and not marker_busy():
+                        speed = max(1, min(255, speed + (5 if key == 'e' else -5)))
+                        revision += 1
                     send(command())
-            elif key in KEYS:
+            elif key in KEYS and not marker_busy():
                 pending = movement_releases.pop(key, None)
                 if pending is not None:
                     timer, released_at = pending
@@ -170,10 +214,30 @@ def main():
                 send(command())
 
         def update():
-            nonlocal latest_ack, last_reply
+            nonlocal latest_ack, last_reply, marker_ack, confirmed_revision, speed, take_ack
             for _ in range(32):
                 try:
-                    latest_ack = client.recv(128)
+                    reply = client.recv(128)
+                    if args.capture_controls:
+                        fields = reply.split(b':')
+                        if len(fields) != 7 or fields[:2] != [b'ACK2', capture_token]:
+                            continue
+                        try:
+                            ack_revision, actual_speed, ack_marker, take = map(int, fields[2:6])
+                            marker_state = fields[6].decode('ascii')
+                        except (ValueError, UnicodeError):
+                            continue
+                        if ack_revision >= confirmed_revision:
+                            confirmed_revision = ack_revision
+                            if ack_revision >= revision:
+                                speed = actual_speed
+                            # A delayed marking ACK must not replace a completion ACK.
+                            if ack_marker > marker_ack[0] or (
+                                ack_marker == marker_ack[0] and marker_ack[1] in ('idle', 'marking')
+                            ):
+                                marker_ack = (ack_marker, marker_state)
+                                take_ack = take
+                    latest_ack = reply
                     last_reply = time.monotonic()
                     if auto_token is not None:
                         if latest_ack == STOPPED + auto_token:
@@ -187,11 +251,17 @@ def main():
                 status.set('No reply from Raspbot')
             elif args.auto:
                 status.set('Connected to Raspbot')
-            else:
+            elif not args.capture_controls:
                 status.set('Raspbot received: ' + latest_ack.decode('ascii', errors='replace'))
+            else:
+                status.set('Connected to Raspbot')
             if args.record:
                 expected = recording_packet(command(), revision, enabled, mode).rsplit(b':', 1)[0]
                 confirmed = time.monotonic() - last_reply <= 0.5 and latest_ack.startswith(expected + b':')
+                if args.capture_controls:
+                    confirmed = time.monotonic() - last_reply <= 0.5 and confirmed_revision >= revision
+                    marker_text = ('Marking: wait before moving' if marker_busy() else marker_ack[1])
+                    capture_status.set(f'Speed {speed or "—"} | Recorded take {take_ack}: {marker_text}')
                 label = MODE_NAMES[mode]
                 state = 'ON' if enabled else 'OFF'
                 recording_status.set(f'Recording {state} | {label} | ' + ('confirmed' if confirmed else 'waiting for receiver'))
@@ -227,7 +297,7 @@ def main():
                 if args.auto and auto_token is not None:
                     packet = STOP + auto_token
                 else:
-                    packet = recording_packet(b'STOP', revision + 1, False, mode) if args.record else b'STOP'
+                    packet = manual_packet(b'STOP', revision + 1, False)
                 client.send(packet)
             except OSError:
                 pass

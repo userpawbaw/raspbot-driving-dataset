@@ -35,7 +35,7 @@
 압축을 푼 뒤 이 폴더에서 실행한다. `runtime/`의 수신기가 ONNX 메타데이터를 읽어 학습과 같은 방식으로 프레임을 선택한다. 기존 수신기가 인식하는 이전 ONNX도 이 수신기에서 사용할 수 있다.
 
 ```bash
-python runtime/raspbot_receiver.py --model models/legacy_recent10.onnx --speed 60 --pan 15 --tilt 100
+python runtime/raspbot_receiver.py --model models/legacy_recent10.onnx --speed 60 --tilt 100
 ```
 
 조작 PC에서는 기존과 동일하게 아래를 실행한 뒤 Space로 시작한다. IP는 실제 값을 넣는다.

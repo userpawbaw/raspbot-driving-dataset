@@ -4,6 +4,8 @@
 
 ## 수집
 
+실차 영상을 시뮬레이터 재현과 동역학 보정에 사용할 때는 [촬영 체크리스트](COLLECTION.md)와 [시뮬레이터 제작·보정 설계](SIMULATION_DESIGN.md)를 참고한다.
+
 Pi에서 기존 Yahboom 모터·서보 모듈과 OpenCV, NumPy를 사용한다. PC 키보드 프로그램에는 Python과 Tk가 필요하다. 학습 PC에는 NumPy, PyTorch, ONNX가 필요하고 Pi에서 자율주행할 때는 ONNX Runtime이 필요하다.
 
 곡선에서는 `--speed`를 좌우 모터 명령의 목표 평균으로 사용한다. 기본값인 `--speed 40 --inner-ratio 0.5`로 전진 좌회전하면 안쪽과 바깥쪽에 각각 27, 53을 보낸다. 바깥쪽이 255에 도달하면 좌우 비율을 유지하며 평균이 낮아진다. 실제 차체 속도는 바닥과 모터 특성에 따라 달라진다. `--motor-ids`는 `왼쪽1 왼쪽2 오른쪽1 오른쪽2` 순서로, Yahboom의 0–3 채널을 한 번씩 지정한다.
@@ -34,6 +36,23 @@ python raspbot_keyboard.py 192.168.1.11 --record
 5. **세션 종료**는 Ctrl+C 또는 제한 도달로 처리한다. 30~40분 분량은 5~10분씩 여러 세션으로 나누면 주행 전체를 단위로 학습·검증을 나누기 쉽다.
 
 쌍으로 저장할 때는 첫 유효 녹화 샘플부터, 단일 legacy 파일로 저장할 때는 첫 유효 이동 샘플부터 `--minutes`가 흐른다. 시작 후에는 저장 OFF 시간도 포함한다. 저장 한도는 기본적으로 분당 600개다. `--samples`로 파일당 한도를 낮출 수 있다. 40분 기준 임시 프레임 공간이 최대 약 352 MiB이며, 최종 파일 두 개가 더 필요하다. 원본과 비슷한 영상에서 압축률을 확인하기 전에는 약 1.1 GiB의 여유를 잡는다. Raspberry Pi의 Linux 로컬 파일시스템에서 사용한다.
+
+### 출발선 확인 및 주행 영상 저장
+
+Pi의 그래픽 세션에서 수신기를 실행하면 왼쪽에 전방 카메라 전체 화면, 오른쪽에 같은 프레임의 실제 32×32 모델 입력이 확대되어 표시된다. 저장이 OFF일 때도 두 화면의 하단을 확인할 수 있다. 키보드 조작은 기존처럼 PC에서 실행한다. 화면이 없는 Pi에서 수집할 때는 `--preview`를 빼면 된다.
+
+```bash
+# Pi의 그래픽 세션 터미널
+python raspbot_receiver.py --record data --minutes 8 --start-condition normal_laps \
+  --drive-video data/front/run_01 --preview
+
+# PC 터미널
+python raspbot_keyboard.py 192.168.1.11 --record
+```
+
+`--drive-video`에는 새 디렉터리를 지정한다. R을 켜서 학습 샘플이 저장되는 동안, 각 샘플의 최신 프레임을 카메라 해상도로 약 10 Hz에서 `front.avi`에 기록한다. `drive.csv`의 0부터 시작하는 `video_frame`과 `sample_index`로 AVI와 NPZ를 대응시킨다. `capture_s`는 프레임 촬영 시각, `sample_s`는 학습 샘플 시각이며 두 값의 기준은 NPZ 세션 시작이다. CSV에는 샘플의 주행 명령, 수집 모드, 구간 번호, 좌우 모터에 보낸 명령값도 들어간다. 영상은 저장 OFF 구간을 건너뛰므로 실제 시간 간격은 CSV에서 확인한다. `commands.csv`에는 저장 OFF를 포함해 모터에 명령을 내린 시각과 값을 따로 기록한다. `session.json`에는 짝이 되는 NPZ 경로, 두 로그의 시간 오프셋, 수집 설정, 영상 누락 수가 들어간다. 영상 인코딩이 밀리면 NPZ를 계속 저장하고 CSV에서 누락된 `sample_index`가 건너뛰어진다.
+
+여러 테이크를 이어 찍을 때는 Pi의 `--sync-tilt`와 PC의 `--capture-controls`를 함께 사용한다. `B`로 새 테이크를 표시하고 `Q/E`로 속도를 5씩 조정한다. 프레임 UTC와 테이크 번호는 `drive.csv`, 표식과 속도 변경 시각은 `events.csv`에 남는다. 수신기는 위아래 서보만 제어한다.
 
 ## 저장 구조
 
@@ -149,5 +168,5 @@ python raspbot_receiver.py --model models/context/hybrid.onnx
 저장소 루트에서 최신 수신기로 실행할 수 있다.
 
 ```bash
-python raspbot_receiver.py --model experiments/temporal-models/models/legacy_recent10.onnx --speed 60 --pan 15 --tilt 100
+python raspbot_receiver.py --model experiments/temporal-models/models/legacy_recent10.onnx --speed 60 --tilt 100
 ```

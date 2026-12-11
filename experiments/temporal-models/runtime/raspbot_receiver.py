@@ -304,7 +304,7 @@ def terminate(signum, frame):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--speed', type=int, default=40)
-    parser.add_argument('--pan', type=int, default=15)
+    parser.add_argument('--pan', type=int, help='Legacy option. The pan servo is never commanded.')
     parser.add_argument('--tilt', type=int, default=100)
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--record', type=Path, metavar='DIR_OR_NPZ',
@@ -348,8 +348,8 @@ def main():
             parser.error('Legacy recording requires a new .npz file in an existing directory')
     if not 1 <= args.speed <= 255:
         parser.error('--speed must be between 1 and 255')
-    if not 0 <= args.pan <= 180 or not 0 <= args.tilt <= 110:
-        parser.error('--pan must be 0–180 and --tilt must be 0–110')
+    if not 0 <= args.tilt <= 110:
+        parser.error('--tilt must be 0–110')
 
     signal.signal(signal.SIGTERM, terminate)
     policy = finish_policy = None
@@ -359,7 +359,7 @@ def main():
         if args.finish_model:
             finish_policy = Policy(args.finish_model, finish=True)
     bot = None if args.dry_run else motor_controller()
-    dataset = Dataset(args.record, args.samples, args.speed, args.pan, args.tilt, paired=paired) if args.record else None
+    dataset = Dataset(args.record, args.samples, args.speed, -1, args.tilt, paired=paired) if args.record else None
     if dataset is not None:
         dataset.metadata.update(start_condition=args.start_condition, inner_ratio=args.inner_ratio,
                                 motor_ids=args.motor_ids, dry_run=args.dry_run)
@@ -385,9 +385,8 @@ def main():
             server.bind(('0.0.0.0', PORT))
             server.settimeout(0.05)
             if bot is not None:
-                bot.Ctrl_Servo(1, args.pan)
                 bot.Ctrl_Servo(2, args.tilt)
-                print(f'Camera set to pan={args.pan}, tilt={args.tilt}', flush=True)
+                print(f'Camera tilt={args.tilt}. Pan servo untouched.', flush=True)
             if stream is not None:
                 stream.thread.start()
                 if not stream.ready.wait(timeout=5):

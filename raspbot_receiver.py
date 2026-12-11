@@ -1,5 +1,7 @@
 import argparse
+import csv
 import importlib
+import json
 import os
 import re
 import tempfile
@@ -15,7 +17,8 @@ from uuid import uuid4
 from raspbot_autonomy import AutonomousControl, RUNNING
 from raspbot_context import MAX_TICK_GAP, context_rows, live_frames
 from raspbot_sampling import LiveSampler
-from raspbot_recording import MODE_NAMES, parse_recording_packet
+from raspbot_recording import (DrivingVideo, MODE_NAMES, MotorCommandLog, TiltCue,
+                               parse_capture_packet, parse_recording_packet)
 
 PORT = 5005
 DEFAULT_INNER_RATIO = 0.5
@@ -106,14 +109,17 @@ def drive_arc(controller, command, speed, motor_ids,
 
 
 SAMPLE_PERIOD = 0.1
+PREVIEW_TITLE = 'Raspbot - camera and model input'
 
 
 class CameraStream:
-    def __init__(self, index):
+    def __init__(self, index, keep_native=False):
         import cv2
         self.cv2 = cv2
         self.index = index
         self.frames = deque(maxlen=10)
+        self.keep_native = keep_native
+        self.native = None
         self.lock = Lock()
         self.closing = Event()
         self.ready = Event()
@@ -136,6 +142,8 @@ class CameraStream:
                 rgb = self.cv2.cvtColor(image, self.cv2.COLOR_BGR2RGB)
                 with self.lock:
                     self.frames.append((timestamp, rgb.transpose(2, 0, 1)))
+                    if self.keep_native:
+                        self.native = frame
                     if len(self.frames) == 5:
                         self.ready.set()
         except Exception as error:
@@ -152,10 +160,30 @@ class CameraStream:
             frames = tuple(frame for frame in frames if frame[0] <= before)
         return frames[-5:]
 
+    def observation(self):
+        with self.lock:
+            return tuple(self.frames)[-5:], self.native
+
     def close(self):
         self.closing.set()
         if self.thread.ident is not None:
             self.thread.join(timeout=1)
+
+
+def show_preview(cv2, native, model_frame):
+    height, width = native.shape[:2]
+    height = min(height, 480)
+    camera = cv2.resize(native, (round(width * height / native.shape[0]), height),
+                        interpolation=cv2.INTER_AREA)
+    model = cv2.cvtColor(model_frame.transpose(1, 2, 0), cv2.COLOR_RGB2BGR)
+    model = cv2.resize(model, (height, height), interpolation=cv2.INTER_NEAREST)
+    for panel, label in ((camera, 'Camera'), (model, 'Model 32x32')):
+        cv2.putText(panel, label, (8, 24), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(panel, label, (8, 24), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6, (255, 255, 255), 1, cv2.LINE_AA)
+    cv2.imshow(PREVIEW_TITLE, cv2.hconcat([camera, model]))
+    cv2.waitKey(1)
 
 
 class Dataset:
@@ -215,7 +243,7 @@ class Dataset:
         n = self.count
         if n == 0:
             print('No samples collected.', flush=True)
-            return
+            return ()
         finish_states = self.np.empty((0, 5, 3, 32, 32), dtype=self.np.uint8)
         finish_frame_timestamps = self.np.empty((0, 5), dtype=self.np.float64)
         finish_timestamps = self.np.empty(0, dtype=self.np.float64)
@@ -240,9 +268,11 @@ class Dataset:
                 print(f'Saved {n} samples to {path.resolve()}', flush=True)
         else:
             self.write_outputs([(self.path, payload)])
+            paths = (self.path,)
             print(f'Saved {n} samples to {self.path.resolve()}', flush=True)
         counts = self.np.bincount(self.actions[:n], minlength=len(ACTIONS))
         print(dict(zip(ACTION_NAMES.values(), counts.tolist())), flush=True)
+        return paths
 
     def save_pair(self, payload):
         import fcntl
@@ -304,11 +334,19 @@ def terminate(signum, frame):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--speed', type=int, default=40)
-    parser.add_argument('--pan', type=int, default=15)
+    parser.add_argument('--pan', type=int, help='Legacy option. The pan servo is never commanded.')
     parser.add_argument('--tilt', type=int, default=100)
+    parser.add_argument('--sync-tilt', type=int, metavar='ANGLE',
+                        help='Alternate vertical angle for the B-key double tilt cue')
+    parser.add_argument('--max-speed', type=int, default=255,
+                        help='Upper bound for live speed changes')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--record', type=Path, metavar='DIR_OR_NPZ',
                         help='Save paired datasets under a directory, or use .npz for legacy recording')
+    parser.add_argument('--drive-video', type=Path, metavar='NEW_DIR',
+                        help='Save camera-resolution video, sample timestamps and motor commands alongside --record')
+    parser.add_argument('--preview', action='store_true',
+                        help='Show the camera and 32x32 input on the receiver computer')
     parser.add_argument('--finish-on-interrupt', action='store_true',
                         help='Mark the finish point when the operator interrupts the receiver')
     parser.add_argument('--inner-ratio', type=float, default=DEFAULT_INNER_RATIO)
@@ -326,6 +364,15 @@ def main():
         parser.error('Invalid inner ratio or finish threshold')
     if args.model and args.record:
         parser.error('--model and --record are separate modes')
+    if args.drive_video is not None and args.record is None:
+        parser.error('--drive-video requires --record')
+    if args.drive_video is not None and args.drive_video.exists():
+        parser.error('--drive-video requires a new output directory')
+    if args.preview and not (args.record or args.model):
+        parser.error('--preview requires --record or --model')
+    has_display = os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')
+    if args.preview and sys.platform.startswith('linux') and not has_display:
+        parser.error('--preview requires a graphical session on the receiver computer')
     if args.finish_model and not args.model:
         parser.error('--finish-model requires --model')
     if args.finish_on_interrupt and args.record is None:
@@ -346,10 +393,13 @@ def main():
             args.record.mkdir(parents=True, exist_ok=True)
         elif args.record.exists() or not args.record.parent.is_dir():
             parser.error('Legacy recording requires a new .npz file in an existing directory')
-    if not 1 <= args.speed <= 255:
-        parser.error('--speed must be between 1 and 255')
-    if not 0 <= args.pan <= 180 or not 0 <= args.tilt <= 110:
-        parser.error('--pan must be 0–180 and --tilt must be 0–110')
+    if not 1 <= args.speed <= args.max_speed <= 255:
+        parser.error('Expected 1 <= --speed <= --max-speed <= 255')
+    if not 0 <= args.tilt <= 110:
+        parser.error('--tilt must be 0–110')
+    if args.sync_tilt is not None and (not paired or args.drive_video is None
+                                      or not 0 <= args.sync_tilt <= 110 or args.sync_tilt == args.tilt):
+        parser.error('--sync-tilt needs paired --record, --drive-video and an alternate angle in 0–110')
 
     signal.signal(signal.SIGTERM, terminate)
     policy = finish_policy = None
@@ -359,11 +409,24 @@ def main():
         if args.finish_model:
             finish_policy = Policy(args.finish_model, finish=True)
     bot = None if args.dry_run else motor_controller()
-    dataset = Dataset(args.record, args.samples, args.speed, args.pan, args.tilt, paired=paired) if args.record else None
+    dataset = Dataset(args.record, args.samples, args.speed, -1, args.tilt, paired=paired) if args.record else None
     if dataset is not None:
         dataset.metadata.update(start_condition=args.start_condition, inner_ratio=args.inner_ratio,
-                                motor_ids=args.motor_ids, dry_run=args.dry_run)
-    stream = CameraStream(args.camera) if dataset is not None or policy is not None else None
+                                motor_ids=args.motor_ids, dry_run=args.dry_run, pan_commanded=False)
+    stream = None
+    if dataset is not None or policy is not None:
+        stream = CameraStream(args.camera, keep_native=args.preview or args.drive_video is not None)
+    video = (DrivingVideo(stream.cv2, args.drive_video, 1 / SAMPLE_PERIOD)
+             if args.drive_video is not None else None)
+    command_log = None
+    event_file = None
+    event_rows = None
+    preview_open = False
+    speed = args.speed
+    take_id = 0
+    marker_state = 'idle'
+    cue = TiltCue(args.tilt, args.sync_tilt) if args.sync_tilt is not None else None
+    last_sync_frame = None
 
     autonomy = AutonomousControl(TIMEOUT) if policy is not None else None
     interrupted_at = None
@@ -372,28 +435,52 @@ def main():
     segment_started = float('inf')
 
     def drive(command):
+        powers = wheel_powers(command, speed, args.inner_ratio)
+        issued = time.monotonic()
         if bot is not None:
-            if command in ARCS:
-                drive_arc(bot, command, args.speed, args.motor_ids, args.inner_ratio)
-            else:
-                set_wheel_powers(bot, args.motor_ids, wheel_powers(command, args.speed))
+            set_wheel_powers(bot, args.motor_ids, powers)
+        returned = time.monotonic()
+        if command_log is not None:
+            command_log.append(issued, returned, command, powers)
         print(command.decode(), flush=True)
 
+    def log_event(event, tilt=''):
+        if event_rows is not None:
+            stamp = time.monotonic()
+            event_rows.writerow((event, take_id, stamp - command_log.origin, command_log.utc(stamp), speed, tilt))
+            event_file.flush()
+
+    def move_tilt(angle):
+        if bot is not None:
+            bot.Ctrl_Servo(2, angle)
+        log_event('tilt', angle)
+
     try:
+        if video is not None:
+            video.directory.mkdir(parents=True)
+            command_log = MotorCommandLog(video.directory / 'commands.csv')
+            event_file = (video.directory / 'events.csv').open('x', newline='', encoding='utf-8')
+            event_rows = csv.writer(event_file)
+            event_rows.writerow(('event', 'take_id', 'command_clock_s', 'utc', 'speed', 'tilt'))
+            log_event('session_start')
         drive(b'STOP')
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
             server.bind(('0.0.0.0', PORT))
             server.settimeout(0.05)
             if bot is not None:
-                bot.Ctrl_Servo(1, args.pan)
                 bot.Ctrl_Servo(2, args.tilt)
-                print(f'Camera set to pan={args.pan}, tilt={args.tilt}', flush=True)
+                print(f'Camera tilt={args.tilt}. Pan servo untouched.', flush=True)
             if stream is not None:
                 stream.thread.start()
                 if not stream.ready.wait(timeout=5):
                     raise RuntimeError('Camera did not return five frames within five seconds')
                 if stream.error is not None:
                     raise RuntimeError('Camera initialization failed') from stream.error
+                if video is not None:
+                    video.thread.start()
+                if args.preview:
+                    stream.cv2.namedWindow(PREVIEW_TITLE, stream.cv2.WINDOW_NORMAL)
+                    preview_open = True
                 if policy is not None:
                     print('ONNX mode: use keyboard --auto. Space or the button starts and stops driving.', flush=True)
                 elif paired:
@@ -403,6 +490,7 @@ def main():
 
             print(f'Listening on UDP {PORT}', flush=True)
             active = desired = b'STOP'
+            active_speed = speed
             last_command = float('-inf')
             next_tick = time.monotonic()
             finish_hits = 0
@@ -414,6 +502,8 @@ def main():
             reverse_since = None
             recording_source = None
             recording_revision = -1
+            capture_client = None
+            last_marker = 0
             segment_id = 0
             context_segment_id = 0
             if stream is not None:
@@ -434,19 +524,39 @@ def main():
                         autonomy.expire(now)
                     recording_source = None
                     recording_mode = None
+                    if cue is not None and cue.running:
+                        marker_state = 'cancelled'
+                        cue.cancel(move_tilt)
+                        log_event('take_cancelled')
                     if active != b'STOP':
                         drive(b'STOP')
                         active = b'STOP'
                         print('Command timeout', flush=True)
 
-                tagged = parse_recording_packet(packet)
+                capture = parse_capture_packet(packet) if video is not None else None
+                if capture is not None:
+                    token, revision, mode, requested_speed, marker, candidate = capture
+                    client = (sender, token)
+                    if candidate not in COMMANDS or (recording_source is not None
+                                                     and client != capture_client):
+                        capture = None
+                    elif client != capture_client:
+                        capture_client = client
+                        recording_revision = -1
+                        last_marker = 0
+                        marker_state = 'idle'
+                    if capture is not None and revision < recording_revision:
+                        capture = None
+                tagged = ((candidate, revision, mode) if capture is not None else parse_recording_packet(packet))
                 if dataset is not None and tagged is not None:
                     candidate, revision, mode = tagged
                     if candidate in COMMANDS and (
                         recording_source is None or
                         (sender == recording_source and revision >= recording_revision)
                     ):
-                        if recording_source is None or revision != recording_revision or mode != recording_mode:
+                        new_segment = (recording_source is None or mode != recording_mode
+                                       or (capture is None and revision != recording_revision))
+                        if new_segment:
                             if mode is not None:
                                 continuous_mode_switch = (sender == recording_source and recording_mode is not None
                                                           and mode != recording_mode
@@ -461,11 +571,33 @@ def main():
                         recording_revision = revision
                         recording_mode = mode
                         command = candidate
+                        if capture is not None:
+                            if requested_speed and speed != min(requested_speed, args.max_speed):
+                                speed = min(requested_speed, args.max_speed)
+                                log_event('speed_set')
+                            if cue is not None and cue.running and mode is None:
+                                marker_state = 'cancelled'
+                                cue.cancel(move_tilt)
+                                log_event('take_cancelled')
+                            if marker > last_marker:
+                                last_marker = marker
+                                marker_state = 'rejected'
+                                if cue is not None and not cue.running and mode is not None and command == b'STOP':
+                                    take_id += 1
+                                    if dataset.started is None:
+                                        dataset.started = now
+                                    log_event('take_start')
+                                    cue.start(now)
+                                    marker_state = 'marking'
                 elif controlled_recording and command in COMMANDS:
                     # Plain packets may stop a controlled recording run but never arm recording.
                     if command == b'STOP':
                         recording_source = None
                         recording_mode = None
+                        if cue is not None and cue.running:
+                            marker_state = 'cancelled'
+                            cue.cancel(move_tilt)
+                            log_event('take_cancelled')
                     else:
                         command = None
 
@@ -485,21 +617,34 @@ def main():
                         reverse_since = None
                 elif command in COMMANDS:
                     last_command = now
-                    desired = command
+                    desired = b'STOP' if cue is not None and cue.running else command
                     if (stream is None or desired == b'STOP') and desired != active:
                         drive(desired)
                         active = desired
-                    reply = packet
+                    reply = (b'ACK2:%s:%d:%d:%d:%d:%s' % (
+                        token, recording_revision, speed, last_marker, take_id, marker_state.encode('ascii')
+                    ) if capture is not None else packet)
                 if reply is not None:
                     try:
                         server.sendto(reply, sender)
                     except OSError:
                         pass
 
+                if cue is not None and cue.running:
+                    oldest_frame = stream.snapshot()[0][0]
+                    if cue.advance(now, move_tilt, oldest_frame):
+                        marker_state = 'ready'
+                        segment_id += 1
+                        context_segment_id += 1
+                        segment_started = cue.settled_after
+                        log_event('take_ready')
+
                 if stream is None:
                     continue
                 if stream.error is not None:
                     raise RuntimeError('Camera capture failed') from stream.error
+                if video is not None and video.error is not None:
+                    raise RuntimeError('Driving video recording failed') from video.error
                 if dataset is not None and dataset.started is not None and now - dataset.started >= args.minutes * 60:
                     break
                 if now < next_tick:
@@ -508,7 +653,15 @@ def main():
                 if next_tick <= now:
                     next_tick = now + SAMPLE_PERIOD
 
-                frames = stream.snapshot()
+                frames, native = stream.observation()
+                if preview_open:
+                    show_preview(stream.cv2, native, frames[-1][1])
+                    try:
+                        preview_open = stream.cv2.getWindowProperty(
+                            PREVIEW_TITLE, stream.cv2.WND_PROP_VISIBLE) >= 1
+                    except stream.cv2.error:
+                        # Some GUI backends raise once the user has closed the window.
+                        preview_open = False
                 timestamp = time.monotonic()
                 if len(frames) != 5 or timestamp - frames[-1][0] >= TIMEOUT:
                     raise RuntimeError('Camera frames are stale')
@@ -576,9 +729,19 @@ def main():
                         active = target
                     continue
 
-                if desired != active:
+                if cue is not None and cue.running:
+                    if frames[-1][0] != last_sync_frame:
+                        captured = frames[-1][0]
+                        video.submit(native, ('', captured - dataset.started, '', 'STOP',
+                                              MODE_NAMES[recording_mode], segment_id, 0, 0, 0, 0,
+                                              command_log.utc(captured), take_id, speed, 'sync'))
+                        last_sync_frame = captured
+                    continue
+
+                if desired != active or (active != b'STOP' and speed != active_speed):
                     drive(desired)
                     active = desired
+                    active_speed = speed
                 if controlled_recording:
                     if recording_mode is None or frames[0][0] < segment_started:
                         continue
@@ -587,7 +750,16 @@ def main():
                 elif dataset.started is None and active != b'STOP':
                     dataset.started = timestamp
                 if dataset.started is not None:
+                    sample_index = dataset.count
                     dataset.append(frames, active, timestamp, recording_mode, segment_id, context_segment_id)
+                    if video is not None and dataset.count > sample_index:
+                        mode = MODE_NAMES[recording_mode] if recording_mode is not None else ''
+                        powers = wheel_powers(active, speed, args.inner_ratio)
+                        captured = frames[-1][0]
+                        video.submit(native, (sample_index, frames[-1][0] - dataset.started,
+                                              timestamp - dataset.started, active.decode('ascii'),
+                                              mode, segment_id, *powers, command_log.utc(captured),
+                                              take_id, speed, 'sample'))
                     if dataset.count == args.samples:
                         break
     except KeyboardInterrupt:
@@ -595,6 +767,9 @@ def main():
     finally:
         try:
             drive(b'STOP')
+            if cue is not None and cue.running:
+                cue.cancel(move_tilt)
+                log_event('take_cancelled')
         finally:
             if stream is not None:
                 try:
@@ -607,11 +782,43 @@ def main():
                             print('Finish not marked: controlled recording was off or switching modes.', flush=True)
                 finally:
                     stream.close()
-                    if dataset is not None:
+                    try:
+                        if event_file is not None:
+                            try:
+                                log_event('session_end')
+                            finally:
+                                event_file.close()
+                        if command_log is not None:
+                            command_log.close()
+                        if preview_open:
+                            stream.cv2.destroyWindow(PREVIEW_TITLE)
+                    finally:
                         try:
-                            dataset.save()
+                            if video is not None and video.thread.ident is not None:
+                                video.close()
                         finally:
-                            dataset.close()
+                            if dataset is not None:
+                                try:
+                                    paths = dataset.save()
+                                    if video is not None and video.thread.ident is not None:
+                                        datasets = [os.path.relpath(path, video.directory) for path in paths]
+                                        manifest = {
+                                            'datasets': datasets,
+                                            'dropped_video_samples': video.dropped,
+                                            'video_complete': video.error is None and video.dropped == 0,
+                                            'sample_zero_in_commands_s': (dataset.started - command_log.origin
+                                                                          if dataset.started is not None else None),
+                                            'session_start_utc': command_log.utc(command_log.origin),
+                                            'session_end_utc': command_log.utc(time.monotonic()),
+                                            'take_count': take_id,
+                                            'sync_tilt': args.sync_tilt,
+                                            'recording': dataset.metadata,
+                                        }
+                                        (video.directory / 'session.json').write_text(
+                                            json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+                                        print(f'Video and driving log: {video.directory.resolve()}', flush=True)
+                                finally:
+                                    dataset.close()
 
 
 if __name__ == '__main__':
